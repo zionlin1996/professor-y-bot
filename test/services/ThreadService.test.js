@@ -190,6 +190,35 @@ describe('ThreadService.resolve — Redis ephemeral path', () => {
     assert.deepEqual(t.history, history)
   })
 
+  it('degrades an image_ref that fails to re-fetch to an [image] text block', async (t) => {
+    // No token → toImageBlock rejects, standing in for any Telegram fetch failure.
+    const savedToken = process.env.TELEGRAM_BOT_TOKEN
+    delete process.env.TELEGRAM_BOT_TOKEN
+    t.after(() => { if (savedToken !== undefined) process.env.TELEGRAM_BOT_TOKEN = savedToken })
+
+    const history = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '@alice: what is this?' },
+          { type: 'image_ref', fileId: 'file-gone', mediaType: 'image/jpeg' }
+        ]
+      },
+      { role: 'assistant', content: 'A cat.' }
+    ]
+    const store = makeStore({
+      'msg:100:42': 'thread-redis-img',
+      'thread:thread-redis-img': JSON.stringify(history)
+    })
+    const s = new ThreadService({ store, db: null, user: null })
+    const thread = await s.resolve('42', '100')
+    assert.deepEqual(thread.history[0].content, [
+      { type: 'text', text: '@alice: what is this?' },
+      { type: 'text', text: '[image]' }
+    ])
+    assert.equal(thread.history[1].content, 'A cat.')
+  })
+
   it('does not resolve a message ID from a different chat', async () => {
     const store = makeStore({
       'msg:100:42': 'thread-redis-abc',

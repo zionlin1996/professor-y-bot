@@ -454,7 +454,7 @@ Images are plumbed from Telegram through to the LLM via a neutral internal forma
 ```
 
 **Image persistence in thread history:** because base64 payloads are large, images are never stored verbatim in Redis or DB:
-- **Redis (ephemeral threads)**: `Thread.serialize()` replaces each image block with a compact `{ type: "image_ref", fileId, mediaType }`. On load, `ThreadService._expandHistory()` re-fetches the image via `toImageBlock({ file_id })` and restores the full block. Telegram `file_id`s are permanent — re-fetching always works.
+- **Redis (ephemeral threads)**: `Thread.serialize()` replaces each image block with a compact `{ type: "image_ref", fileId, mediaType }`. On load, `ThreadService.resolve()` re-fetches each image via `toImageBlock({ file_id })` and restores the full block. Telegram `file_id`s are permanent, but the fetch itself can still fail (network, Telegram outage); a failed re-fetch degrades that block to `{ type: "text", text: "[image]" }` instead of failing the whole history load.
 - **DB (regular threads)**: `attachmentFileId` and `attachmentMediaType` are stored on the `Message` row (text only in `content`). `ThreadService.load()` re-fetches the image via `toImageBlock` when reconstructing each message's content array.
 
 **Per-backend translation:**

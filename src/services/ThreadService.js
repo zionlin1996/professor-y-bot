@@ -191,10 +191,12 @@ class ThreadService {
       serialized.map(async (msg) => {
         if (!Array.isArray(msg.content)) return msg
         const expanded = await Promise.all(
-          msg.content.map((b) => {
+          msg.content.map(async (b) => {
             if (b.type !== 'image_ref') return b
             try {
-              return toImageBlock({ file_id: b.fileId })
+              // `return await`, not `return`: the rejection must surface inside
+              // this try, or one failed re-fetch rejects the whole history load.
+              return await toImageBlock({ file_id: b.fileId })
             } catch {
               return { type: 'text', text: '[image]' }
             }
