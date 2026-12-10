@@ -66,6 +66,7 @@ src/
   libs/
     formatReply.js            ← converts LLM markdown output to Telegram HTML
     attachments.js            ← getLastImage() and toImageBlock() for image support
+    threadLock.js             ← withThreadLock(threadService, incoming, exchange): resolves/creates the thread and runs exchange(thread) under a per-thread AsyncLock (see "Conversation threads")
     escapeHtml.js             ← escapeHtml(str): escapes & < > " — use on every user/LLM-supplied string interpolated into a parse_mode HTML message or the archive page
     formatInfo.js             ← formatInfo(llm, thread, {format}): formats !info metadata block; format "html" (default) or "plain"
     exportHtml.js             ← renders thread history as self-contained HTML (used by GET /archive/:hash)
@@ -224,7 +225,12 @@ Key API: `resolveOrCreate(incoming)` creates or continues a thread; `appendPromp
 - Redis TTL: 7-day rolling on all keys; regular threads resolve via DB indefinitely
 - **Message IDs are per-chat**: Telegram `message_id` is only unique within a chat, so every lookup is scoped by `chatId` — DB queries filter on `thread.chatId`, Redis keys are `msg:{chatId}:{messageId}`. Never look up a message by ID alone.
 
-**Concurrent replies into the same thread are serialized.** Each `ThreadService` instance is per-event, so nothing prevents two overlapping Telegram updates (e.g. two people replying into the same thread before the first reply has been answered) from calling `resolveOrCreate`/`appendPrompt`/`updateReply` concurrently — one request could load history while another's message is still unanswered (DB), or two `updateReply` calls could race and clobber each other's full-history overwrite (Redis/ephemeral). To prevent this, `index.js` computes `threadService.lockKeyFor(message)` before doing any work and, when it resolves to an existing thread id, wraps the entire `resolveOrCreate → appendPrompt → llm.chat → sendMessage → updateReply` exchange in `threadLock.acquire(lockKey, ...)`, a process-wide `AsyncLock` instance (`async-lock` package) keyed by thread id. This guarantees a second reply into a thread always sees the first exchange's fully-persisted result before proceeding, at the cost of processing overlapping replies to one thread sequentially rather than in parallel. Brand-new threads (no `replyToId`) are never locked since each gets its own fresh random id.
+**Concurrent replies into the same thread are serialized.** Each `ThreadService` instance is per-event, so nothing prevents two overlapping Telegram updates (e.g. two people replying into the same thread before the first reply has been answered) from calling `resolveOrCreate`/`appendPrompt`/`updateReply` concurrently — one request could load history while another's message is still unanswered (DB), or two `updateReply` calls could race and clobber each other's full-history overwrite (Redis/ephemeral). To prevent this, `index.js` runs the whole `resolveOrCreate → appendPrompt → llm.chat → sendMessage → updateReply` exchange through `withThreadLock(threadService, message, exchange)` (`src/libs/threadLock.js`), which holds a process-wide `AsyncLock` (`async-lock` package) keyed by thread id:
+
+- **Existing thread** (`lockKeyFor` finds one): the lock is acquired *before* `resolveOrCreate`, so history is loaded only after any in-flight exchange has fully persisted.
+- **New thread**: `resolveOrCreate` creates it, then the lock is acquired on the fresh id *before* the exchange runs. This matters because `appendPrompt` maps the user's message to the thread before the LLM call — a reply to that first message arriving mid-exchange finds the thread and must wait. Nothing can find the thread before the lock is taken, since the only message→thread mapping is written inside the exchange.
+
+This guarantees a second reply into a thread always sees the previous exchange's fully-persisted result, at the cost of processing overlapping replies to one thread sequentially rather than in parallel. Different threads still run concurrently.
 
 The lock is in-process only — correct for the current single-instance deployment, but would need to be swapped for a distributed lock (e.g. Redis `SET NX PX`) if the bot is ever scaled to multiple replicas.
 

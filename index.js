@@ -26,8 +26,7 @@ const startSubscriber = require('./src/libs/subscriber')
 const profileGuard = require('./src/libs/bot/guards/profile')
 const pmOnly = require('./src/libs/bot/guards/pm-only')
 const escapeHtml = require('./src/libs/escapeHtml')
-const AsyncLock = require('async-lock')
-const threadLock = new AsyncLock()
+const { withThreadLock } = require('./src/libs/threadLock')
 
 function backendRows (names) {
   const rows = []
@@ -121,16 +120,12 @@ bot.onMessage(async (message, services) => {
     const user = userService.current
     if (message.isPrivate && user.isRestricted) { return bot.sendMessage(chatId, 'Access denied.') }
 
-    // Serialize the whole exchange per thread: two replies racing into the
-    // same thread must not interleave their resolve/append/chat/update steps,
-    // or the LLM sees a half-written history and later writes clobber it.
-    const lockKey = await threadService.lockKeyFor(message)
-    const runExchange = async () => {
-      // Resolve the thread context with the message data
-      const thread = await threadService.resolveOrCreate(message)
-      // Incoming message is not in a valid thread context, ignore it
-      if (!thread) return
-
+    // Serialize the whole exchange per thread — including a brand-new thread's
+    // first exchange: two replies racing into the same thread must not
+    // interleave their resolve/append/chat/update steps, or the LLM sees a
+    // half-written history and later writes clobber it. withThreadLock skips
+    // the exchange when the message isn't in (and doesn't start) a thread.
+    await withThreadLock(threadService, message, async (thread) => {
       // Create the prompt for the LLM
       const prompt = await userService.createPrompt()
       if (prompt.isEmpty) return
@@ -160,13 +155,7 @@ bot.onMessage(async (message, services) => {
       await threadService.updateReply(sentMsg.message_id, {
         replyModel: llm.providerInfo()
       })
-    }
-
-    if (lockKey) {
-      await threadLock.acquire(lockKey, runExchange)
-    } else {
-      await runExchange()
-    }
+    })
   } catch (error) {
     console.error('Error handling message:', error)
     await bot.sendMessage(
