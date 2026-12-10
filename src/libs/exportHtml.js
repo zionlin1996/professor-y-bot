@@ -1,12 +1,5 @@
 const { marked } = require('marked')
-
-function escapeHtml (str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
+const escapeHtml = require('./escapeHtml')
 
 // Extract the @username prefix that index.js prepends to every user message.
 function parseUserMessage (content) {

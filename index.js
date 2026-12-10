@@ -25,6 +25,7 @@ const {
 const startSubscriber = require('./src/libs/subscriber')
 const profileGuard = require('./src/libs/bot/guards/profile')
 const pmOnly = require('./src/libs/bot/guards/pm-only')
+const escapeHtml = require('./src/libs/escapeHtml')
 const AsyncLock = require('async-lock')
 const threadLock = new AsyncLock()
 
@@ -205,7 +206,7 @@ bot.onCommand(
       admins.map((admin) =>
         bot.sendMessage(
           admin.id,
-          `New user joined: ${displayName} (ID: <code>${uid}</code>)\nGrant PM access?`,
+          `New user joined: ${escapeHtml(displayName)} (ID: <code>${escapeHtml(uid)}</code>)\nGrant PM access?`,
           {
             parse_mode: 'HTML',
             reply_markup: {
@@ -251,7 +252,7 @@ bot.onCommand(
 
     return bot.sendMessage(
       chatId,
-      `<b>${displayName}'s profile:</b>\n\n${record.notes}`,
+      `<b>${escapeHtml(displayName)}'s profile:</b>\n\n${escapeHtml(record.notes)}`,
       { parse_mode: 'HTML', reply_to_message_id: id }
     )
   }
@@ -382,7 +383,7 @@ bot.onCallback(async (query, services) => {
           })
         }
         await bot.editMessageText(
-          `${message.text}\n\n✓ <b>Enabled</b> by ${actorName}`,
+          `${escapeHtml(message.text)}\n\n✓ <b>Enabled</b> by ${escapeHtml(actorName)}`,
           { chat_id: chatId, message_id: messageId, parse_mode: 'HTML' }
         )
         await bot.sendMessage(
@@ -391,7 +392,7 @@ bot.onCallback(async (query, services) => {
         )
       } else {
         await bot.editMessageText(
-          `${message.text}\n\n— <b>Ignored</b> by ${actorName}`,
+          `${escapeHtml(message.text)}\n\n— <b>Ignored</b> by ${escapeHtml(actorName)}`,
           { chat_id: chatId, message_id: messageId, parse_mode: 'HTML' }
         )
       }
@@ -456,6 +457,12 @@ bot.onCallback(async (query, services) => {
     console.error('[callback] error:', err)
     await bot.answerCallbackQuery(query.id, { text: 'Something went wrong' })
   }
+})
+
+// Last-resort safety net: log instead of letting Node terminate the process.
+// Message/stack only — Telegram request errors embed the bot token in the URL.
+process.on('unhandledRejection', (err) => {
+  console.error('[process] unhandled rejection:', err?.stack || err?.message || String(err))
 })
 
 async function main () {

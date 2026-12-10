@@ -1,6 +1,12 @@
 const TelegramBot = require('node-telegram-bot-api')
 const IncomingMessage = require('./dto/IncomingMessage')
 
+// Log the stack/message only — node-telegram-bot-api errors carry the request
+// (whose URL embeds the bot token) on extra properties.
+function describeError (err) {
+  return err?.stack || err?.message || String(err)
+}
+
 class EnhancedBot extends TelegramBot {
   handleMessage = () => {}
   handleCallback = () => {}
@@ -16,7 +22,7 @@ class EnhancedBot extends TelegramBot {
       throw new Error('Telegram bot token is required')
     }
 
-    const { serviceContainerFactory } = options
+    this._serviceContainerFactory = options.serviceContainerFactory
 
     this.on('error', (error) => {
       console.error('Bot error:', error)
@@ -26,25 +32,47 @@ class EnhancedBot extends TelegramBot {
       console.error('Polling error:', error)
     })
 
-    this.on('message', async (msg) => {
-      const incoming = new IncomingMessage(msg)
-      const services = serviceContainerFactory()
+    // Listeners are async and EventEmitter ignores their promises, so any
+    // rejection escaping a handler would become an unhandled rejection and
+    // terminate the process. dispatch*() never reject.
+    this.on('message', (msg) => this.dispatchMessage(msg))
+    this.on('callback_query', (query) => this.dispatchCallback(query))
+  }
+
+  /** Route a raw Telegram message to its command handler or the message handler. Never rejects. */
+  async dispatchMessage (msg) {
+    let incoming
+    try {
+      incoming = new IncomingMessage(msg)
+      const services = this._serviceContainerFactory()
       await services.get('llm').init()
       if (incoming.isCommand) {
-        const command = incoming.command
-        const handler = this.callbackHandlers[command]
-        if (handler) {
-          return handler(incoming, services)
-        }
+        const handler = this.callbackHandlers[incoming.command]
+        if (handler) return await handler(incoming, services)
       }
-      return this.handleMessage(incoming, services)
-    })
+      return await this.handleMessage(incoming, services)
+    } catch (err) {
+      console.error('[bot] message handler error:', describeError(err))
+      // Only notify on commands: the message handler has its own catch, and a
+      // generic error in a group for a message we'd have ignored is just noise.
+      if (incoming?.isCommand) {
+        await this.sendMessage(incoming.chatId, 'Sorry, something went wrong. Please try again.', {
+          reply_to_message_id: incoming.id
+        }).catch(() => {})
+      }
+    }
+  }
 
-    this.on('callback_query', async (query) => {
-      const services = serviceContainerFactory()
+  /** Route a callback_query to the callback handler. Never rejects. */
+  async dispatchCallback (query) {
+    try {
+      const services = this._serviceContainerFactory()
       await services.get('llm').init()
-      return this.handleCallback(query, services)
-    })
+      return await this.handleCallback(query, services)
+    } catch (err) {
+      console.error('[bot] callback handler error:', describeError(err))
+      await this.answerCallbackQuery(query.id, { text: 'Something went wrong' }).catch(() => {})
+    }
   }
 
   onMessage (callback) {

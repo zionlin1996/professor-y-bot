@@ -34,7 +34,7 @@ The bot activates in group chats whenever it is **@mentioned** — either in a r
 index.js                      ← thin bootstrap: resolves deps from container, registers bot event handlers
 src/
   container.js                ← DI container: registers all singletons (bot, store, db) and per-request factories (llm, thread, user); use container.get(name) to resolve
-  bot.js                      ← EnhancedBot: accepts serviceContainerFactory in constructor; creates a service container per event and passes it as second arg to onMessage/onCommand/onCallback handlers; dispatches commands via onCommand registry, forwards the rest to onMessage handler
+  bot.js                      ← EnhancedBot: accepts serviceContainerFactory in constructor; creates a service container per event and passes it as second arg to onMessage/onCommand/onCallback handlers; dispatches commands via onCommand registry, forwards the rest to onMessage handler; dispatchMessage/dispatchCallback never reject (see "Handler error safety")
   setup.js                    ← dev (polling) vs production (webhook) setup
   constants/
     commands.js               ← SLASH_COMMANDS, INLINE_COMMANDS, and BOT_COMMANDS (Telegram registration list)
@@ -66,6 +66,7 @@ src/
   libs/
     formatReply.js            ← converts LLM markdown output to Telegram HTML
     attachments.js            ← getLastImage() and toImageBlock() for image support
+    escapeHtml.js             ← escapeHtml(str): escapes & < > " — use on every user/LLM-supplied string interpolated into a parse_mode HTML message or the archive page
     formatInfo.js             ← formatInfo(llm, thread, {format}): formats !info metadata block; format "html" (default) or "plain"
     exportHtml.js             ← renders thread history as self-contained HTML (used by GET /archive/:hash)
     redis.js                  ← shared Redis client (null when REDIS_PASSWORD unset)
@@ -167,6 +168,15 @@ The `!info` inline action generates a shareable archive link embedded in the bot
 
 - **Group Privacy Mode must be disabled** via BotFather (`/setprivacy → Disable`) for the bot to receive `@mention` messages in groups
 - The bot responds to text messages, image messages (compressed photos and uncompressed image documents), and stickers
+
+## Handler error safety
+
+Telegram events are delivered via EventEmitter, which ignores the promises returned by async listeners — an error escaping a handler would be an unhandled rejection, which terminates the Node process. To prevent one bad message from taking the bot down:
+
+- `EnhancedBot.dispatchMessage(msg)` / `dispatchCallback(query)` (`src/bot.js`) wrap the whole dispatch — `llm.init()`, guards, command handlers, the message handler, the callback handler — in try/catch and never reject. Failed **commands** get a generic "Sorry, something went wrong" reply; failed plain messages send nothing (the `onMessage` handler has its own catch, and noise in groups is unwanted); failed callbacks get an error toast via `answerCallbackQuery`. Sending the error notice is itself best-effort.
+- `index.js` registers a last-resort `process.on('unhandledRejection')` logger.
+- All these logs print `err.stack`/`err.message` only — never the full error object, since node-telegram-bot-api errors carry the request URL containing the bot token.
+- **HTML escaping:** any user- or LLM-supplied string (usernames, `first_name`, profile notes, a callback's `message.text`) interpolated into a `parse_mode: 'HTML'` message must go through `escapeHtml` (`src/libs/escapeHtml.js`). Unescaped `<` makes Telegram reject the whole message.
 
 ## Telegram command list
 
