@@ -1,9 +1,9 @@
 const { GoogleGenAI } = require('@google/genai')
-const remindTool = require('../tools/remind')
-const fetchUrlTool = require('../tools/fetch-url')
-const searchMapTool = require('../tools/search-map')
-const recommendMealTool = require('../tools/recommend-meal')
-const userProfileTool = require('../tools/user-profile')
+const { toolDefinitions } = require('../tools')
+const { runToolLoop } = require('../toolLoop')
+
+// generateContent-capable models that still can't hold a text chat.
+const NON_CHAT_MODEL = /(embedding|image|tts|live|transcribe|banana|aqa)/
 
 class GeminiBackend {
   constructor () {
@@ -12,7 +12,8 @@ class GeminiBackend {
     }
 
     this.client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
-    this.model = 'gemini-2.5-flash'
+    // gemini-2.5-flash was shut down 2026-12-01; this is Google's listed replacement.
+    this.model = 'gemini-3.5-flash-lite'
   }
 
   normalizeMessages (messages) {
@@ -33,9 +34,70 @@ class GeminiBackend {
     })
   }
 
-  async complete (messages, { chatId, userId, username } = {}) {
-    const normalized = this.normalizeMessages(messages)
+  /**
+   * Gemini 3 models can combine Google-hosted tools (Google Search, URL context)
+   * with our function declarations — a Preview feature. GEMINI_BUILTIN_TOOLS=off
+   * turns the hosted tools off, leaving only the shared client-side tools.
+   */
+  builtinToolsEnabled () {
+    return process.env.GEMINI_BUILTIN_TOOLS !== 'off'
+  }
 
+  /** Provider tool list: optional Google-hosted tools + the shared client-side tools. */
+  buildTools () {
+    return [
+      ...(this.builtinToolsEnabled() ? [{ googleSearch: {} }, { urlContext: {} }] : []),
+      {
+        functionDeclarations: toolDefinitions().map((d) => ({
+          name: d.name,
+          description: d.description,
+          // Our schemas are JSON Schema; `parameters` expects the OpenAPI subset.
+          parametersJsonSchema: d.parameters
+        }))
+      }
+    ]
+  }
+
+  /** runToolLoop adapter over generateContent; state = { contents, config }. */
+  toolLoopAdapter () {
+    return {
+      send: async (state) => {
+        const response = await this.client.models.generateContent({
+          model: this.model,
+          contents: state.contents,
+          config: state.config
+        })
+        const parts = response.candidates?.[0]?.content?.parts ?? []
+        return {
+          raw: parts,
+          // Read text from the parts directly (skipping thoughts) rather than
+          // response.text, which warns when function-call parts are present.
+          text: parts.filter((p) => p.text && !p.thought).map((p) => p.text).join(''),
+          toolCalls: parts
+            .filter((p) => p.functionCall)
+            .map((p) => ({ id: p.functionCall.id, name: p.functionCall.name, args: p.functionCall.args }))
+        }
+      },
+      appendToolResults: (state, turn, results) => {
+        // Replay the model's parts verbatim: Gemini 3 rejects the next request (400)
+        // if a functionCall part loses its thoughtSignature, so never rebuild or merge them.
+        state.contents.push({ role: 'model', parts: turn.raw })
+        state.contents.push({
+          role: 'user',
+          parts: results.map((r) => ({
+            functionResponse: {
+              ...(r.id && { id: r.id }),
+              name: r.name,
+              response: r.isError ? { error: r.content } : { result: r.content }
+            }
+          }))
+        })
+      }
+    }
+  }
+
+  async complete (messages, ctx = {}) {
+    const normalized = this.normalizeMessages(messages)
     const systemMessage = normalized.find((m) => m.role === 'system')
     const conversationMessages = normalized.filter((m) => m.role !== 'system')
 
@@ -44,96 +106,17 @@ class GeminiBackend {
       parts: Array.isArray(msg.content) ? msg.content : [{ text: msg.content }]
     }))
 
-    // Gemini does not allow mixing built-in tools (googleSearch) with
-    // functionDeclarations in the same request — use functionDeclarations only.
-    const functionDeclarations = [
-      {
-        name: fetchUrlTool.definition.name,
-        description: fetchUrlTool.definition.description,
-        parameters: fetchUrlTool.definition.parameters
-      },
-      {
-        name: searchMapTool.definition.name,
-        description: searchMapTool.definition.description,
-        parameters: searchMapTool.definition.parameters
-      },
-      {
-        name: recommendMealTool.definition.name,
-        description: recommendMealTool.definition.description,
-        parameters: recommendMealTool.definition.parameters
-      }
-    ]
-    if (remindTool.enabled) {
-      functionDeclarations.push({
-        name: remindTool.definition.name,
-        description: remindTool.definition.description,
-        parameters: remindTool.definition.parameters
-      })
+    const config = { tools: this.buildTools() }
+    if (this.builtinToolsEnabled()) {
+      // Required when mixing hosted tools with function declarations. The response
+      // then also carries toolCall/toolResponse parts for the hosted tools; they are
+      // resolved server-side (the loop only executes functionCall parts) but must be
+      // sent back unchanged, which appendToolResults does by replaying turn.raw.
+      config.toolConfig = { includeServerSideToolInvocations: true }
     }
-    if (userProfileTool.enabled) {
-      functionDeclarations.push(
-        {
-          name: userProfileTool.getDefinition.name,
-          description: userProfileTool.getDefinition.description,
-          parameters: userProfileTool.getDefinition.parameters
-        },
-        {
-          name: userProfileTool.updateDefinition.name,
-          description: userProfileTool.updateDefinition.description,
-          parameters: userProfileTool.updateDefinition.parameters
-        }
-      )
-    }
-    const tools = [{ functionDeclarations }]
+    if (systemMessage) config.systemInstruction = systemMessage.content
 
-    const config = { tools }
-    if (systemMessage) {
-      config.systemInstruction = systemMessage.content
-    }
-
-    let response = await this.client.models.generateContent({
-      model: this.model,
-      contents,
-      config
-    })
-
-    // Handle function calls
-    const parts = response.candidates?.[0]?.content?.parts ?? []
-    const functionCalls = parts.filter((p) => p.functionCall)
-
-    if (functionCalls.length > 0) {
-      contents.push({ role: 'model', parts })
-
-      const responseParts = await Promise.all(
-        functionCalls.map(async (p) => {
-          let result
-          if (p.functionCall.name === fetchUrlTool.definition.name) {
-            result = await fetchUrlTool.execute(p.functionCall.args)
-          } else if (p.functionCall.name === searchMapTool.definition.name) {
-            result = await searchMapTool.execute(p.functionCall.args)
-          } else if (p.functionCall.name === recommendMealTool.definition.name) {
-            result = await recommendMealTool.execute(p.functionCall.args)
-          } else if (p.functionCall.name === remindTool.definition.name) {
-            result = await remindTool.execute(p.functionCall.args, { chatId })
-          } else if (p.functionCall.name === userProfileTool.getDefinition.name) {
-            result = await userProfileTool.getProfile(p.functionCall.args, { chatId, userId, username })
-          } else if (p.functionCall.name === userProfileTool.updateDefinition.name) {
-            result = await userProfileTool.updateProfile(p.functionCall.args, { chatId, userId, username })
-          }
-          return {
-            functionResponse: {
-              name: p.functionCall.name,
-              response: { result }
-            }
-          }
-        })
-      )
-
-      contents.push({ role: 'user', parts: responseParts })
-      response = await this.client.models.generateContent({ model: this.model, contents, config })
-    }
-
-    return response.text
+    return runToolLoop(this.toolLoopAdapter(), { contents, config }, ctx)
   }
 
   async listModels () {
@@ -141,7 +124,7 @@ class GeminiBackend {
     const pager = await this.client.models.list()
     for await (const m of pager) models.push(m)
     return models
-      .filter((m) => m.name?.includes('gemini') && !m.name?.includes('embedding'))
+      .filter((m) => m.supportedActions?.includes('generateContent') && !NON_CHAT_MODEL.test(m.name))
       .map((m) => m.name.replace('models/', ''))
   }
 }

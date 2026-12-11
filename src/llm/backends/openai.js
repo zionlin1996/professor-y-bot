@@ -1,9 +1,11 @@
 const OpenAI = require('openai')
-const remindTool = require('../tools/remind')
-const fetchUrlTool = require('../tools/fetch-url')
-const userProfileTool = require('../tools/user-profile')
-const searchMapTool = require('../tools/search-map')
-const recommendMealTool = require('../tools/recommend-meal')
+const { toolDefinitions } = require('../tools')
+const { runToolLoop } = require('../toolLoop')
+
+const GITHUB_READ_TOOLS = ['get_file_contents', 'search_code']
+
+// gpt-* also covers models that can't hold a chat (audio, realtime, image, …).
+const NON_CHAT_MODEL = /(audio|realtime|transcribe|tts|image|search|embedding)/
 
 class OpenAIBackend {
   constructor () {
@@ -12,7 +14,8 @@ class OpenAIBackend {
     }
 
     this.client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
-    this.model = 'gpt-4o-mini'
+    // gpt-4o-mini is deprecated (shutdown 2027-01-14); this is OpenAI's recommended replacement.
+    this.model = 'gpt-6-luna'
   }
 
   normalizeMessages (messages) {
@@ -34,133 +37,85 @@ class OpenAIBackend {
     })
   }
 
-  async complete (messages, { chatId, userId, username } = {}) {
+  /** Provider tool list: OpenAI-hosted web search + the shared client-side tools + GitHub MCP. */
+  buildTools () {
+    const tools = [
+      { type: 'web_search' }, // replaces the legacy web_search_preview
+      ...toolDefinitions().map((d) => ({
+        type: 'function',
+        name: d.name,
+        description: d.description,
+        parameters: d.parameters,
+        // Explicit: otherwise the API tries to coerce schemas into strict mode,
+        // which treats our optional parameters differently.
+        strict: false
+      }))
+    ]
+    if (process.env.GITHUB_TOKEN) {
+      tools.push({
+        type: 'mcp',
+        server_label: 'github',
+        server_url: 'https://api.githubcopilot.com/mcp/',
+        headers: { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` },
+        // Read-only on OpenAI. The write tools (create_branch, create_or_update_file,
+        // create_pull_request) stay off until they can be limited to admins.
+        allowed_tools: GITHUB_READ_TOOLS,
+        // OpenAI asks for approval before every MCP call by default, and the bot
+        // can't answer approval requests — without this the tools never run.
+        require_approval: 'never'
+      })
+    }
+    return tools
+  }
+
+  /** runToolLoop adapter over the Responses API; `params` is the conversation state. */
+  toolLoopAdapter () {
+    return {
+      send: async (params) => {
+        const response = await this.client.responses.create(params)
+        return {
+          raw: response,
+          text: response.output_text ?? '',
+          // Web search and MCP run server-side; only function calls are ours.
+          toolCalls: response.output
+            .filter((item) => item.type === 'function_call')
+            .map((c) => ({ id: c.call_id, name: c.name, args: c.arguments }))
+        }
+      },
+      appendToolResults: (params, turn, results) => {
+        params.input = [
+          ...params.input,
+          ...turn.raw.output,
+          ...results.map((r) => ({
+            type: 'function_call_output',
+            call_id: r.id,
+            output: r.content
+          }))
+        ]
+      }
+    }
+  }
+
+  async complete (messages, ctx = {}) {
     const normalized = this.normalizeMessages(messages)
     const systemMessage = normalized.find((m) => m.role === 'system')
     const inputMessages = normalized.filter((m) => m.role !== 'system')
 
-    const tools = [
-      { type: 'web_search_preview' },
-      {
-        type: 'function',
-        name: fetchUrlTool.definition.name,
-        description: fetchUrlTool.definition.description,
-        parameters: fetchUrlTool.definition.parameters
-      },
-      {
-        type: 'function',
-        name: searchMapTool.definition.name,
-        description: searchMapTool.definition.description,
-        parameters: searchMapTool.definition.parameters
-      },
-      {
-        type: 'function',
-        name: recommendMealTool.definition.name,
-        description: recommendMealTool.definition.description,
-        parameters: recommendMealTool.definition.parameters
-      }
-    ]
-    if (remindTool.enabled) {
-      tools.push({
-        type: 'function',
-        name: remindTool.definition.name,
-        description: remindTool.definition.description,
-        parameters: remindTool.definition.parameters
-      })
-    }
-    if (userProfileTool.enabled) {
-      tools.push(
-        {
-          type: 'function',
-          name: userProfileTool.getDefinition.name,
-          description: userProfileTool.getDefinition.description,
-          parameters: userProfileTool.getDefinition.parameters
-        },
-        {
-          type: 'function',
-          name: userProfileTool.updateDefinition.name,
-          description: userProfileTool.updateDefinition.description,
-          parameters: userProfileTool.updateDefinition.parameters
-        }
-      )
-    }
-
-    tools.push({
-      type: 'mcp',
-      server_label: 'github',
-      server_url: 'https://api.githubcopilot.com/mcp/',
-      headers: { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` },
-      allowed_tools: [
-        'get_file_contents',
-        'search_code',
-        'create_branch',
-        'create_or_update_file',
-        'create_pull_request'
-      ]
-    })
-
     const params = {
       model: this.model,
       input: inputMessages,
-      tools
+      tools: this.buildTools()
     }
+    if (systemMessage) params.instructions = systemMessage.content
 
-    if (systemMessage) {
-      params.instructions = systemMessage.content
-    }
-
-    let response = await this.client.responses.create(params)
-
-    // Handle client-side function calls (web_search is server-side and resolves automatically)
-    const functionCalls = response.output.filter(
-      (item) => item.type === 'function_call'
-    )
-    if (functionCalls.length > 0) {
-      const newInput = [...params.input, ...response.output]
-
-      for (const call of functionCalls) {
-        const args = JSON.parse(call.arguments)
-        let result
-        if (call.name === fetchUrlTool.definition.name) {
-          result = await fetchUrlTool.execute(args)
-        } else if (call.name === searchMapTool.definition.name) {
-          result = await searchMapTool.execute(args)
-        } else if (call.name === recommendMealTool.definition.name) {
-          result = await recommendMealTool.execute(args)
-        } else if (call.name === remindTool.definition.name) {
-          result = await remindTool.execute(args, { chatId })
-        } else if (call.name === userProfileTool.getDefinition.name) {
-          result = await userProfileTool.getProfile(args, {
-            chatId,
-            userId,
-            username
-          })
-        } else if (call.name === userProfileTool.updateDefinition.name) {
-          result = await userProfileTool.updateProfile(args, {
-            chatId,
-            userId,
-            username
-          })
-        }
-        newInput.push({
-          type: 'function_call_output',
-          call_id: call.call_id,
-          output: result
-        })
-      }
-
-      params.input = newInput
-      response = await this.client.responses.create(params)
-    }
-
-    return response.output_text
+    return runToolLoop(this.toolLoopAdapter(), params, ctx)
   }
 
   async listModels () {
     const all = []
     for await (const m of this.client.models.list()) all.push(m)
     return all
-      .filter((m) => /^(gpt-|o1|o3|o4)/.test(m.id))
+      .filter((m) => /^gpt-/.test(m.id) && !NON_CHAT_MODEL.test(m.id) && !m.shutdown_date)
       .sort((a, b) => b.created - a.created)
       .slice(0, 6)
       .map((m) => m.id)

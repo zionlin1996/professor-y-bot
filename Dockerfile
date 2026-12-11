@@ -1,4 +1,5 @@
-FROM node:20.18.1-alpine
+# Node 22+ is required by openai v7 and @google/genai v3.
+FROM node:22-alpine
 
 ARG TELEGRAM_BOT_TOKEN
 ARG TELEGRAM_BOT_USERNAME

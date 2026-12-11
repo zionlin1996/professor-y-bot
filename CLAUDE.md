@@ -56,7 +56,9 @@ src/
     extensions/
       baki-memes.json         ← 490 Baki meme entries as flat `{ caption: url }` pairs used by the !baki inline action
       mygo-memes.json         ← 1,170 MyGO anime meme entries as flat `{ alt: url }` pairs used by the !mygo inline action
+    toolLoop.js               ← runToolLoop(adapter, state, ctx): shared multi-round tool loop used by every backend (see "Tools and the tool loop")
     tools/
+      index.js                ← tool registry (TOOLS), toolDefinitions(), executeTool() — the single source of client-side tools for all backends
       remind.js               ← schedule_reminder tool definition + executor (shared across backends)
       fetch-url.js            ← fetch_url tool: fetches a URL via Jina Reader and returns markdown content
       user-profile.js         ← get_user_profile / update_user_profile tools: read/write per-user Markdown notes in DB
@@ -85,7 +87,7 @@ prisma/
 scripts/
   start.sh                    ← container entrypoint: runs prod:db:setup then yarn start
   setup-db.js                 ← NODE_ENV-aware DB setup: SQLite for dev, PostgreSQL for prod
-Dockerfile                    ← production image (node:20.18.1-alpine, port 80)
+Dockerfile                    ← production image (node:22-alpine — Node 22+ required by openai v7 / @google/genai v3; port 80)
 captain-definition            ← CapRover deployment config
 .env.example                  ← all supported environment variables
 ```
@@ -196,11 +198,33 @@ yarn clear-commands
 - **Script**: `scripts/clear-commands.js` — calls `deleteMyCommands` across all scopes (default, private chats, group chats, admins), prints before/after state
 - Adding a new command: add the key to `SLASH_COMMANDS` in `src/constants/commands.js`, add a `{ command, description }` entry to `BOT_COMMANDS`, and register a `bot.onCommand(SLASH_COMMANDS.X, ...)` handler in `index.js`
 
+## Tools and the tool loop
+
+Client-side tools (the ones the bot executes itself) live in **one registry**, `src/llm/tools/index.js`, and run through **one shared loop**, `src/llm/toolLoop.js`. Every backend offers exactly the registry's tools, so tool support can't drift between providers.
+
+- **Registry entry**: `{ definition: { name, description, parameters }, enabled?: () => boolean, execute: async (args, ctx) => string }`; `ctx = { chatId, userId, username }`. `toolDefinitions()` returns the enabled definitions for a backend to convert.
+- **`executeTool(call, ctx)` never throws**: unknown/disabled tools, unparseable JSON arguments, and exceptions thrown by a tool come back as `{ content: "Error: …", isError: true }` so the model can recover in its reply instead of the whole chat failing. Backends map `isError` to their provider's error flag where one exists (Claude `is_error`, Gemini `response.error`).
+- **`runToolLoop(adapter, state, ctx)`** calls the model until it answers without requesting tools, executing the requested tools between turns (calls within one turn run in parallel). This is what makes multi-step flows in `TOOLS.md` work (e.g. `get_user_profile` → `recommend_meal`). After `DEFAULT_MAX_TOOL_ROUNDS` (8) rounds, further calls get a "limit reached, answer now" error result; a model that still won't stop makes the loop throw rather than spin.
+- **Provider-hosted tools** — Claude/OpenAI web search and the GitHub MCP server — are executed by the provider, so they stay in each backend's `buildTools()` and never reach the loop.
+
+**Adding a tool:** create `src/llm/tools/<name>.js` exporting a `definition` and an `execute`, add one entry to `TOOLS` in `src/llm/tools/index.js`, and document when to call it in `src/llm/prompts/TOOLS.md`. No backend changes.
+
+## Claude backend notes
+
+`src/llm/backends/claude.js` uses `@anthropic-ai/sdk` v1+, which sends API version `2026-10-21` and the key as `Authorization: Bearer`. Things to keep in mind when editing it:
+
+- **No sampling parameters**: `temperature`/`top_p`/`top_k` return 400 on API version `2026-10-21` (and on Claude 4.7+/Haiku 5.5 models). Don't add them.
+- **Adaptive thinking is on by default** on current models (Haiku 5.5 default effort `medium`), and it counts toward `max_tokens`. That is why `max_tokens` is 16000. Responses can start with `thinking` blocks, so always read text by block `type` (`textOf()`), never `content[0]`.
+- **History must stay append-only**: thinking blocks are only valid while everything before them is unchanged. Tool results, `pause_turn` continuations and the Cyrillic language retry all push the assistant's full `response.content` back unchanged. Never strip or edit blocks.
+- **No assistant prefill**: Haiku 5.5 rejects a final assistant turn. `messages` must end with a user turn.
+- **Refusals**: `stop_reason: "refusal"` (HTTP 200) is checked before content is read. The bot replies with a short fixed apology and skips the language retry. There is no server-side fallback for Haiku 5.5.
+
 ## Adding a new LLM backend
 
-1. Create `src/llm/backends/<name>.js` — implement a class with a single `async complete(messages)` method that accepts an OpenAI-style messages array (`[{ role, content }]`) and returns a string
+1. Create `src/llm/backends/<name>.js` — a class with `async complete(messages, ctx)` that accepts an OpenAI-style messages array (`[{ role, content }]`) and returns a string
    - `content` may be a plain string (text-only) or an array of blocks (multimodal). Image blocks use the neutral format `{ type: "image", mediaType, data }` — implement a `normalizeMessages()` method to translate these to your backend's format before the API call
    - If the backend uses a different system prompt format (like Anthropic), extract the `role: 'system'` entry from the array and handle it internally
+   - **Tools**: don't dispatch tools yourself. Implement `buildTools()` (convert `toolDefinitions()` to the provider's format, plus any provider-hosted tools) and a `toolLoopAdapter()` returning `{ send(state), appendToolResults(state, turn, results) }` (+ `continuePaused` if the provider can pause a turn), then `return runToolLoop(adapter, state, ctx)`. `send` returns `{ text, toolCalls: [{ id, name, args }], paused? }`; `args` may be an object or a JSON string. See the existing backends and `test/llm/backends/toolLoop.test.js`
 2. Register the backend in `src/services/LLMService.js`:
    ```js
    const BACKENDS = {
@@ -210,7 +234,6 @@ yarn clear-commands
    };
    ```
 3. Add the relevant env vars to `.env.example` and `Dockerfile`
-4. Set `LLM_BACKEND=yourbackend` in `.env`
 
 ## Conversation threads
 
@@ -321,9 +344,9 @@ Keyword filters are a separate concept from actions. They are hardcoded string p
 
 The active backend and model are selected at runtime via `/model` — no env vars needed. The selection is persisted to Redis with no expiry (`store.set(..., null)`) so it survives restarts.
 
-- **Default (first boot / no Redis):** `claude / claude-haiku-4-5-20251001` (hardcoded in `src/services/LLMService.js`)
+- **Default (first boot / no Redis):** `claude / claude-haiku-5-5` (hardcoded in `src/services/LLMService.js`)
 - **`llm.init()`** — called per-request at the start of each handler (and once on startup in `main()` as a warm-up); loads the stored `setting:active_model` key and calls `_initBackend(backend, model)` on the instance; falls back silently to default if the key is missing or the stored backend has no API key
-- **`llm.listModels()`** — instantiates each backend whose API key is set, calls `listModels()` on it, and caches results in `LLMService.modelListCache` (static — shared across all instances); OpenAI returns the 6 most recent chat models (filtered by `gpt-*|o1|o3|o4`, sorted by `created`); Gemini returns all `gemini-*` non-embedding models; Claude returns all `claude-*` models; Lumo returns a hardcoded list. Read the cache via `llm.availableBackends()`, `llm.models(backendName)`, `llm.modelAt(backendName, index)`
+- **`llm.listModels()`** — instantiates each backend whose API key is set, calls `listModels()` on it, and caches results in `LLMService.modelListCache` (static — shared across all instances); OpenAI returns the 6 most recent `gpt-*` chat models (excluding audio/realtime/transcribe/tts/image/search/embedding variants and any model with a `shutdown_date`, sorted by `created`); Gemini returns models whose `supportedActions` include `generateContent`, excluding embedding/image/tts/live/transcribe variants; Claude returns all `claude-*` models; Lumo returns a hardcoded list. Read the cache via `llm.availableBackends()`, `llm.models(backendName)`, `llm.modelAt(backendName, index)`
 - **`llm.setActiveModel(backend, model)`** — calls `_initBackend()` then persists to Redis
 - **Callback flow** — `callback_data` prefixes: `mp:{backend}` (show provider's models), `ms:{backend}:{index}` (select model by cache index), `mb` (back to provider list); index avoids the Telegram 64-byte callback data limit on long model names
 - **Admin guard** — `permissionLevel === 0` in the DB; checked via `userService.current.isAdmin` after `userService.loadFrom(incoming)` for both `/model` and callback queries
@@ -334,9 +357,9 @@ All backends have web search enabled by default — no extra configuration neede
 
 | Backend | Mechanism                                                                                                                                          |
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude  | `web_search_20250305` built-in tool; Anthropic executes searches server-side via a standard multi-turn tool loop                                   |
-| OpenAI  | `web_search_preview` tool via the Responses API; the tool loop is handled server-side automatically                                                |
-| Gemini  | No built-in web search — Gemini API forbids combining `googleSearch` with `functionDeclarations` in the same request; use `fetch_url` tool instead |
+| Claude  | `web_search_20260318` (dynamic filtering) on Claude 4.6+; models before 4.6 picked via `/model` (3.x, 4.0–4.5) automatically get the basic `web_search_20250305`. Executed server-side by Anthropic |
+| OpenAI  | `web_search` tool (replaced the legacy `web_search_preview`) via the Responses API; executed server-side by OpenAI |
+| Gemini  | `googleSearch` + `urlContext` hosted tools alongside our function declarations — a **Preview** feature on Gemini 3 models, requiring `toolConfig.includeServerSideToolInvocations: true`. On by default; set `GEMINI_BUILTIN_TOOLS=off` to fall back to our tools only (`fetch_url` for links) |
 | Lumo    | No web search — not available via the Lumo API                                                                                                     |
 
 ## URL fetching
@@ -406,11 +429,11 @@ The Claude and OpenAI backends can read source files, search code, and create br
   - `create_pull_request` — open a PR
 - **Flow**: Claude always starts by reading `CLAUDE.md` from the repo to locate the relevant files, then reads the specific source files for precise implementation details
 - **Mechanism**: Both Claude and OpenAI execute MCP tools server-side — no custom dispatch needed in the tool loop
-  - **Claude**: `client.beta.messages.create()` with `betas: ["mcp-client-2025-11-20"]`; toolset configured via `mcp_servers` + `mcp_toolset` entry in `tools`
-  - **OpenAI**: `client.responses.create()` with `{ type: "mcp", server_label, server_url, headers, allowed_tools }` entry in `tools`
+  - **Claude**: `client.beta.messages.create()` with `betas: ["mcp-client-2025-11-20"]`; toolset configured via `mcp_servers` + `mcp_toolset` entry in `tools` (both halves are required). All three are only sent when `GITHUB_TOKEN` is set
+  - **OpenAI**: `client.responses.create()` with `{ type: "mcp", server_label, server_url, headers, allowed_tools, require_approval: "never" }` entry in `tools` — **read-only** (`get_file_contents`, `search_code`) until the write tools can be limited to admins. `require_approval: "never"` is essential: OpenAI otherwise asks for approval before every MCP call, which the bot can't answer, so the tools never run. Only sent when `GITHUB_TOKEN` is set
 - **MCP server**: `https://api.githubcopilot.com/mcp/` (GitHub's hosted Copilot MCP endpoint); allowlisted to the five tools above
 - **Requires**: `GITHUB_TOKEN` env var — a GitHub Personal Access Token (classic, `repo` scope) belonging to a bot account with Write collaborator access to the repo
-- **Supported backends**: Claude and OpenAI. Gemini (experimental SDK-only, not wired up) and Lumo (no MCP support) are excluded.
+- **Supported backends**: Claude (all five tools) and OpenAI (read-only tools). Gemini and Lumo have no MCP integration.
 - **Tool guidance**: `src/llm/prompts/TOOLS.md` instructs the LLM when and how to call the GitHub tools
 
 ## User profiles

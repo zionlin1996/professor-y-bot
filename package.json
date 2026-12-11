@@ -36,8 +36,8 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.39.0",
-    "@google/genai": "^1.44.0",
+    "@anthropic-ai/sdk": "^1.19.0",
+    "@google/genai": "^3.9.0",
     "@prisma/client": "^6.13.0",
     "async-lock": "^1.4.1",
     "dotenv": "^16.3.1",
@@ -45,7 +45,7 @@
     "ioredis": "^5.10.1",
     "marked": "^9.0.0",
     "node-telegram-bot-api": "^0.66.0",
-    "openai": "^4.28.0",
+    "openai": "^7.72.0",
     "pg": "^8.20.0",
     "string-width": "4",
     "table": "^6.9.0",
@@ -59,7 +59,7 @@
     "standard": "^17.1.2"
   },
   "engines": {
-    "node": ">=20.18.1"
+    "node": ">=22"
   },
   "lint-staged": {
     "*.js": "standard"

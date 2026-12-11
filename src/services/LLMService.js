@@ -24,7 +24,7 @@ const BACKENDS = {
 }
 
 const DEFAULT_BACKEND = 'claude'
-const DEFAULT_MODEL = 'claude-haiku-4-5-20251001'
+const DEFAULT_MODEL = 'claude-haiku-5-5'
 const SETTINGS_KEY = 'setting:active_model'
 
 class LLMService {

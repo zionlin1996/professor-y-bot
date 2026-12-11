@@ -1,7 +1,6 @@
 const OpenAI = require('openai')
-const remindTool = require('../tools/remind')
-const fetchUrlTool = require('../tools/fetch-url')
-const searchMapTool = require('../tools/search-map')
+const { toolDefinitions } = require('../tools')
+const { runToolLoop } = require('../toolLoop')
 
 class LumoBackend {
   constructor () {
@@ -68,68 +67,46 @@ class LumoBackend {
     }
   }
 
-  async complete (messages, { chatId } = {}) {
-    const normalized = this.normalizeMessages(messages)
+  /** Provider tool list: the shared client-side tools (Lumo has no hosted tools). */
+  buildTools () {
+    return toolDefinitions().map((d) => ({
+      type: 'function',
+      function: { name: d.name, description: d.description, parameters: d.parameters }
+    }))
+  }
 
-    const params = { model: this.model, messages: normalized }
-
-    params.tools = [
-      {
-        type: 'function',
-        function: {
-          name: fetchUrlTool.definition.name,
-          description: fetchUrlTool.definition.description,
-          parameters: fetchUrlTool.definition.parameters
+  /** runToolLoop adapter over streamed Chat Completions; `params` is the conversation state. */
+  toolLoopAdapter () {
+    return {
+      send: async (params) => {
+        const message = await this._streamToMessage(params)
+        return {
+          raw: message,
+          text: message.content ?? '',
+          toolCalls: (message.tool_calls ?? []).map((c) => ({
+            id: c.id,
+            name: c.function.name,
+            args: c.function.arguments
+          }))
         }
       },
-      {
-        type: 'function',
-        function: {
-          name: searchMapTool.definition.name,
-          description: searchMapTool.definition.description,
-          parameters: searchMapTool.definition.parameters
+      appendToolResults: (params, turn, results) => {
+        params.messages.push(turn.raw)
+        for (const r of results) {
+          params.messages.push({ role: 'tool', tool_call_id: r.id, content: r.content })
         }
       }
-    ]
-    if (remindTool.enabled) {
-      params.tools.push({
-        type: 'function',
-        function: {
-          name: remindTool.definition.name,
-          description: remindTool.definition.description,
-          parameters: remindTool.definition.parameters
-        }
-      })
     }
-    params.tool_choice = 'auto'
+  }
 
-    let message = await this._streamToMessage(params)
-
-    // Handle tool calls
-    if (message.tool_calls?.length) {
-      params.messages = [...params.messages, message]
-
-      for (const call of message.tool_calls) {
-        const args = JSON.parse(call.function.arguments)
-        let result
-        if (call.function.name === fetchUrlTool.definition.name) {
-          result = await fetchUrlTool.execute(args)
-        } else if (call.function.name === remindTool.definition.name) {
-          result = await remindTool.execute(args, { chatId })
-        } else if (call.function.name === searchMapTool.definition.name) {
-          result = await searchMapTool.execute(args)
-        }
-        params.messages.push({
-          role: 'tool',
-          tool_call_id: call.id,
-          content: result
-        })
-      }
-
-      message = await this._streamToMessage(params)
+  async complete (messages, ctx = {}) {
+    const params = {
+      model: this.model,
+      messages: this.normalizeMessages(messages),
+      tools: this.buildTools(),
+      tool_choice: 'auto'
     }
-
-    return message.content
+    return runToolLoop(this.toolLoopAdapter(), params, ctx)
   }
 
   async listModels () {
